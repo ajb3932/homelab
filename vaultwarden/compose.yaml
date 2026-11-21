@@ -20,6 +20,14 @@ services:
       SMTP_PORT: $SMTP_PORT
       SMTP_SSL: $SMTP_SSL
       SMTP_USERNAME: $SMTP_USERNAME
+      SSO_ENABLED: "true"
+      SSO_AUTHORITY: https://auth.piandchips.uk
+      SSO_CLIENT_ID: vaultwarden
+      SSO_CLIENT_SECRET: $SSO_CLIENT_SECRET
+      SSO_SCOPES: "email profile offline_access"
+      SSO_PKCE: "true"
+      SSO_SIGNUPS_MATCH_EMAIL: "true"
+      SSO_ONLY: "false"
       SMTP_PASSWORD: $SMTP_PASSWORD
     volumes:
       - /lab/appdata/vaultwarden:/data/
