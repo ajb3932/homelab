@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: dec6bfdf437e
+      homelab.config-hash: 3dfada288474
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -518,14 +518,14 @@ configs:
       AUDIO='-iname *.flac -o -iname *.mp3 -o -iname *.opus -o -iname *.m4a -o -iname *.ogg'
       W=$$(mktemp -d)
       echo "== $$(date) start"
-      beet ls -f '$$path' > "$$W/known"
+      { beet ls -f '$$path'; echo //; } > "$$W/known"   # '//' sentinel: busybox grep -f with an empty file matches everything
       find /music -type f \( $$AUDIO \) -mmin +10 | grep -vxFf "$$W/known" > "$$W/new" || true
       echo "new files: $$(wc -l < "$$W/new")"
       if [ -s "$$W/new" ]; then
         sed 's#/[^/]*$$##' "$$W/new" | sort | uniq -c > "$$W/counts"
         awk '$$1>=10 {sub(/^ *[0-9]+ /,""); print}' "$$W/counts" > "$$W/bigdirs"
         # files sitting directly in a big folder are handled by the album import below
-        while IFS= read -r d; do awk -v d="$$d/" 'index($$0,d)==1 && index(substr($$0,length(d)+1),"/")==0' "$$W/new"; done < "$$W/bigdirs" > "$$W/inbig"
+        { while IFS= read -r d; do awk -v d="$$d/" 'index($$0,d)==1 && index(substr($$0,length(d)+1),"/")==0' "$$W/new"; done < "$$W/bigdirs"; echo //; } > "$$W/inbig"
         grep -vxFf "$$W/inbig" "$$W/new" | tr '\n' '\0' > "$$W/singles" || true
         echo "== albums"
         while IFS= read -r d; do
