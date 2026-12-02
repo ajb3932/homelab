@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: 81a86d7e76bc
+      homelab.config-hash: 8b4a29f8ea16
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -452,6 +452,9 @@ configs:
         'Anne‐Marie' (U+2010) and 'Anne-Marie' are the same artist;
       - a single track with no album gets album=title (a "single"), so Navidrome never
         shows '[Unknown Album]';
+      - an unmatched (as-is) track whose artist only differs in capitalisation from one
+        already in the library takes the library's spelling ('orla gartland' -> 'Orla
+        Gartland'), preferring the MusicBrainz-matched spelling, then the most common;
       - log every file move to /config/moves.tsv so relink.py can tell music-grabber
         where its downloads went (it rebuilds its playlists from the paths it stored)."""
       from beets.plugins import BeetsPlugin
@@ -477,6 +480,20 @@ configs:
           if isinstance(v, list):
               return [_norm(x) for x in v]
           return v
+
+
+      def canonical(lib, field, value):
+          """The library's spelling of `value` in `field`, ignoring case, or None."""
+          if not value:
+              return None
+          with lib.transaction() as tx:
+              rows = tx.query(
+                  f"SELECT {field}, SUM(mb_trackid != '') AS mb, COUNT(*) AS n FROM items "
+                  f"WHERE {field} = ? COLLATE NOCASE "
+                  f"GROUP BY {field} ORDER BY mb DESC, n DESC LIMIT 1",
+                  (value,),
+              )
+          return rows[0][0] if rows and rows[0][0] != value else None
 
 
       def normalise(obj):
@@ -507,11 +524,23 @@ configs:
               if task.skip:
                   return
               album = getattr(task, "album", None)
-              if album is not None and normalise(album):
-                  album.store(inherit=True)
+              if album is not None:
+                  changed = normalise(album)
+                  c = None if task.apply else canonical(session.lib, "albumartist", album.albumartist)
+                  if c:
+                      album.albumartist = c
+                      changed = True
+                  if changed:
+                      album.store(inherit=True)
               asis_write = not task.apply and session.config["write"].get(bool)
               for item in task.imported_items():
                   changed = normalise(item)
+                  if not task.apply:   # as-is: keep the library's spelling of the artist
+                      for f in ("artist", "albumartist"):
+                          c = canonical(session.lib, f, item.get(f))
+                          if c:
+                              item[f] = c
+                              changed = True
                   if item.album_id is None and not item.get("album"):
                       item["album"] = item["title"]
                       item["albumartist"] = item["artist"]
