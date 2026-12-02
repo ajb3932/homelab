@@ -329,6 +329,37 @@ services:
       # - NAVIDROME_PASS=yourpassword
       - JELLYFIN_URL=${JELLYFIN_URL}
       - JELLYFIN_API_KEY=${JELLYFIN_API_KEY}
+  beets:
+    # Tags/organises /pool/media/music nightly with MusicBrainz + AcoustID, embeds lyrics (LRCLIB/Genius).
+    # Config/scripts inlined below (configs: content), state + logs in /lab/appdata/media/beets.
+    # Manual run: docker exec beets sh /etc/beets/nightly.sh   Logs: /lab/appdata/media/beets/logs/
+    image: lscr.io/linuxserver/beets:latest
+    container_name: beets
+    restart: unless-stopped
+    labels:
+      homelab.config-hash: dec6bfdf437e
+    user: 1000:1000
+    entrypoint: ["sh", "/etc/beets/scheduler.sh"]
+    ulimits:
+      nofile: {soft: 65536, hard: 65536}   # beets' fingerprinting leaks file handles on big runs
+    environment:
+      - HOME=/config
+      - BEETSDIR=/config
+      - PYTHONPATH=/config/pylib
+      - TZ=${TZ}
+      - RUN_AT=03:00
+    configs:
+      - source: beets_config
+        target: /config/config.yaml
+      - source: beets_normpunct
+        target: /etc/beets/plugins/normpunct.py
+      - source: beets_nightly
+        target: /etc/beets/nightly.sh
+      - source: beets_scheduler
+        target: /etc/beets/scheduler.sh
+    volumes:
+      - /pool/media/music:/music
+      - /lab/appdata/media/beets:/config
   navidrome:
     container_name: navidrome
     image: deluan/navidrome:latest
@@ -351,3 +382,187 @@ networks:
     external: true
   db_network:
     external: true
+configs:
+  beets_config:
+    content: |
+      # beets production config - library at /music (= /pool/media/music)
+      directory: /music
+      library: /config/library.db
+      statefile: /config/state.pickle
+      pluginpath: [/etc/beets/plugins]
+      plugins: musicbrainz chroma ftintitle lyrics normpunct filetote playlist duplicates info
+      original_date: yes            # use first-release year (e.g. 52nd Street = 1978)
+
+      import:
+        write: yes
+        move: yes
+        copy: no
+        quiet: yes
+        quiet_fallback: asis         # unmatched: keep tags, still file into Artist/Album; retried nightly
+        incremental: yes
+        incremental_skip_later: yes
+        duplicate_action: keep
+        languages: en
+        log: /config/logs/import.log
+
+      match:
+        strong_rec_thresh: 0.15
+        max_rec:
+          missing_tracks: strong
+        distance_weights:
+          missing_tracks: 0.1
+        preferred:
+          countries: ['GB', 'US', 'XW']
+          media: ['Digital Media', 'CD']
+          original_year: yes
+
+      chroma:
+        auto: yes
+      acoustid:
+        apikey: 3qldUSo8ji
+      ftintitle:
+        auto: yes
+      lyrics:
+        auto: yes                    # embed lyrics in tags on import (Navidrome reads embedded lyrics)
+        synced: yes
+        sources: lrclib genius
+      filetote:                      # carry .lrc sidecars + album art along when audio files move
+        pairing:
+          enabled: yes
+          extensions: .lrc
+        filenames: folder.jpg cover.jpg
+      playlist:                      # rewrite .m3u entries when files move, so playlists never break
+        auto: yes
+        playlist_dir: /music/playlists
+        relative_to: playlist
+
+      paths:
+        default: $$albumartist/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
+        "singleton:true album::.": $$artist/$$album/%if{$$track,$$track }$$title
+        singleton: $$artist/Singles/$$title
+        comp: Compilations/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
+
+  beets_normpunct:
+    content: |
+      """Local tidy-ups for Navidrome:
+      - replace typographic hyphens/quotes (MusicBrainz style) with plain ASCII ones so
+        'Anne‐Marie' (U+2010) and 'Anne-Marie' are the same artist;
+      - a single track with no album gets album=title (a "single"), so Navidrome never
+        shows '[Unknown Album]'."""
+      from beets.plugins import BeetsPlugin
+
+      TABLE = str.maketrans({
+          "‐": "-", "‑": "-", "‒": "-", "–": "-", "−": "-",
+          "‘": "'", "’": "'", "‛": "'", "′": "'",
+          "“": '"', "”": '"',
+      })
+      FIELDS = (
+          "artist", "artist_sort", "artist_credit", "artists", "artists_sort", "artists_credit",
+          "albumartist", "albumartist_sort", "albumartist_credit", "albumartists",
+          "albumartists_sort", "albumartists_credit", "title", "album",
+      )
+
+
+      def _norm(v):
+          if isinstance(v, str):
+              return v.translate(TABLE)
+          if isinstance(v, list):
+              return [_norm(x) for x in v]
+          return v
+
+
+      def normalise(obj):
+          changed = False
+          for f in FIELDS:
+              if f in obj:
+                  old = obj.get(f)
+                  new = _norm(old)
+                  if new != old:
+                      obj[f] = new
+                      changed = True
+          return changed
+
+
+      class NormPunctPlugin(BeetsPlugin):
+          def __init__(self):
+              super().__init__()
+              # Runs after items are added to the library, before files are moved/written,
+              # for matched *and* as-is imports.
+              self.import_stages = [self.stage]
+
+          def stage(self, session, task):
+              if task.skip:
+                  return
+              album = getattr(task, "album", None)
+              if album is not None and normalise(album):
+                  album.store(inherit=True)
+              asis_write = not task.apply and session.config["write"].get(bool)
+              for item in task.imported_items():
+                  changed = normalise(item)
+                  if item.album_id is None and not item.get("album"):
+                      item["album"] = item["title"]
+                      item["albumartist"] = item["artist"]
+                      item["albumtype"] = "single"
+                      changed = True
+                  if changed:
+                      item.store()
+                      if asis_write:   # matched items get written by beets itself
+                          item.try_write()
+  beets_nightly:
+    content: |
+      #!/bin/sh
+      # Nightly beets pass. Imports audio files beets doesn't know yet:
+      #   folders with >=10 tracks -> matched as albums, everything else -> matched track-by-track.
+      # Unmatched files are imported as-is (tags kept, filed into Artist/Album) and retried weekly.
+      set -uf
+      AUDIO='-iname *.flac -o -iname *.mp3 -o -iname *.opus -o -iname *.m4a -o -iname *.ogg'
+      W=$$(mktemp -d)
+      echo "== $$(date) start"
+      beet ls -f '$$path' > "$$W/known"
+      find /music -type f \( $$AUDIO \) -mmin +10 | grep -vxFf "$$W/known" > "$$W/new" || true
+      echo "new files: $$(wc -l < "$$W/new")"
+      if [ -s "$$W/new" ]; then
+        sed 's#/[^/]*$$##' "$$W/new" | sort | uniq -c > "$$W/counts"
+        awk '$$1>=10 {sub(/^ *[0-9]+ /,""); print}' "$$W/counts" > "$$W/bigdirs"
+        # files sitting directly in a big folder are handled by the album import below
+        while IFS= read -r d; do awk -v d="$$d/" 'index($$0,d)==1 && index(substr($$0,length(d)+1),"/")==0' "$$W/new"; done < "$$W/bigdirs" > "$$W/inbig"
+        grep -vxFf "$$W/inbig" "$$W/new" | tr '\n' '\0' > "$$W/singles" || true
+        echo "== albums"
+        while IFS= read -r d; do
+          # import only this folder's own files: ignore its subfolders (handled separately)
+          ov="$$W/ignore.yaml"
+          { echo "ignore:"; for p in '.*' '*~' 'System Volume Information' 'lost+found'; do echo "  - \"$$p\""; done
+            find "$$d" -mindepth 1 -maxdepth 1 -type d | while IFS= read -r sub; do
+              b=$$(printf '%s' "$${sub##*/}" | sed 's/[][*?]/[&]/g; s/\\/\\\\/g; s/"/\\"/g'); echo "  - \"$$b\""; done; } > "$$ov"
+          case "$$d" in /music/VA-*) g="" ;; *) g="--group-albums" ;; esac
+          beet -c "$$ov" import -q --flat $$g "$$d"
+        done < "$$W/bigdirs"
+        echo "== singles"; xargs -0 -r beet import -q -s < "$$W/singles"
+      fi
+      if [ "$$(date +%u)" = 7 ]; then   # Sundays: retry MusicBrainz for as-is items, and missing lyrics
+        echo "== weekly retry"
+        beet import -q -L -s singleton:true 'mb_trackid::^$$'
+        beet import -q -L 'mb_albumid::^$$' singleton:false
+        beet lyrics 'lyrics::^$$'
+      fi
+      echo "== $$(date) done"
+      rm -rf "$$W"
+  beets_scheduler:
+    content: |
+      #!/bin/sh
+      # Container entrypoint: installs the filetote plugin once, then runs nightly.sh daily at RUN_AT.
+      set -u
+      export PYTHONPATH=/config/pylib
+      mkdir -p /config/logs
+      [ -d /config/pylib/beetsplug ] || pip install -q --no-deps --target /config/pylib beets-filetote==1.3.7
+      run() {
+        sh /etc/beets/nightly.sh >> "/config/logs/nightly-$$(date +%F).log" 2>&1
+        find /config/logs -name 'nightly-*.log' -mtime +30 -delete
+      }
+      echo "beets scheduler: daily run at $${RUN_AT:=03:00}"
+      while true; do
+        now=$$(date +%s); next=$$(date -d "$$RUN_AT" +%s)
+        [ "$$next" -le "$$now" ] && next=$$((next + 86400))
+        sleep $$((next - now))
+        run
+      done
