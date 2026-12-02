@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: 3dfada288474
+      homelab.config-hash: 81a86d7e76bc
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -357,9 +357,12 @@ services:
         target: /etc/beets/nightly.sh
       - source: beets_scheduler
         target: /etc/beets/scheduler.sh
+      - source: beets_relink
+        target: /etc/beets/relink.py
     volumes:
       - /pool/media/music:/music
       - /lab/appdata/media/beets:/config
+      - /lab/appdata/media/mgrbr:/mgrbr   # music-grabber DB: relink.py updates paths of files beets moved
   navidrome:
     container_name: navidrome
     image: deluan/navidrome:latest
@@ -437,19 +440,24 @@ configs:
         relative_to: playlist
 
       paths:
+        "singleton:false album::^$$": $$albumartist/$$title/%if{$$track,$$track }$$title   # album-less tracks in an as-is album import
         default: $$albumartist/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
         "singleton:true album::.": $$artist/$$album/%if{$$track,$$track }$$title
         singleton: $$artist/Singles/$$title
         comp: Compilations/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
-
   beets_normpunct:
     content: |
       """Local tidy-ups for Navidrome:
       - replace typographic hyphens/quotes (MusicBrainz style) with plain ASCII ones so
         'Anne‐Marie' (U+2010) and 'Anne-Marie' are the same artist;
       - a single track with no album gets album=title (a "single"), so Navidrome never
-        shows '[Unknown Album]'."""
+        shows '[Unknown Album]';
+      - log every file move to /config/moves.tsv so relink.py can tell music-grabber
+        where its downloads went (it rebuilds its playlists from the paths it stored)."""
       from beets.plugins import BeetsPlugin
+      from beets.util import displayable_path
+
+      MOVES = "/config/moves.tsv"
 
       TABLE = str.maketrans({
           "‐": "-", "‑": "-", "‒": "-", "–": "-", "−": "-",
@@ -489,6 +497,11 @@ configs:
               # Runs after items are added to the library, before files are moved/written,
               # for matched *and* as-is imports.
               self.import_stages = [self.stage]
+              self.register_listener("item_moved", self.moved)
+
+          def moved(self, item, source, destination):
+              with open(MOVES, "a", encoding="utf-8") as f:
+                  f.write(f"{displayable_path(source)}\t{displayable_path(destination)}\n")
 
           def stage(self, session, task):
               if task.skip:
@@ -545,6 +558,7 @@ configs:
         beet import -q -L 'mb_albumid::^$$' singleton:false
         beet lyrics 'lyrics::^$$'
       fi
+      python3 /etc/beets/relink.py
       echo "== $$(date) done"
       rm -rf "$$W"
   beets_scheduler:
@@ -566,3 +580,43 @@ configs:
         sleep $$((next - now))
         run
       done
+  beets_relink:
+    content: |
+      """Point music-grabber at files beets moved, so its playlists (rebuilt from the paths
+      it stored) keep them. Reads /config/moves.tsv (old<TAB>new, written by normpunct),
+      updates music-grabber's DB, then archives the processed moves."""
+      import os, sqlite3, sys, time
+
+      MOVES, DB = "/config/moves.tsv", "/mgrbr/music_grabber.db"
+      if not os.path.exists(MOVES):
+          sys.exit(0)
+      work = MOVES + ".processing"
+      if os.path.exists(work):                     # left over from an interrupted run
+          with open(MOVES, "a", encoding="utf-8") as f:
+              f.writelines(open(work, encoding="utf-8"))
+      os.replace(MOVES, work)                      # new moves during this run go to a fresh file
+      moves = {}
+      for line in open(work, encoding="utf-8"):
+          src, _, dst = line.rstrip("\n").partition("\t")
+          if src and dst:
+              moves[src] = dst
+      def final(p, seen=0):                        # follow chains: a -> b -> c
+          while p in moves and seen < 50:
+              p, seen = moves[p], seen + 1
+          return p
+      n = 0
+      try:
+          db = sqlite3.connect(DB, timeout=60)
+          for src in moves:
+              dst = final(src)
+              for t in ("watched_playlist_tracks", "watched_artist_tracks"):
+                  n += db.execute(f"UPDATE {t} SET resolved_path=? WHERE resolved_path=?", (dst, src)).rowcount
+          db.commit()
+      except sqlite3.Error as e:
+          print(f"relink: music-grabber DB error, will retry next run: {e}")
+          with open(MOVES, "a", encoding="utf-8") as f:
+              f.writelines(open(work, encoding="utf-8"))
+          os.remove(work)
+          sys.exit(0)
+      os.replace(work, f"/config/logs/moves-{time.strftime('%Y%m%d-%H%M%S')}.tsv")
+      print(f"relink: {len(moves)} moves, {n} music-grabber entries updated")
