@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: 8b4a29f8ea16
+      homelab.config-hash: 5d17cc56adbf
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -439,11 +439,16 @@ configs:
         playlist_dir: /music/playlists
         relative_to: playlist
 
+      normpunct:
+        aliases:            # other names an artist appears under -> the name to file them as
+          Santan Dave: Dave
+          MILEY: Miley Cyrus
+
       paths:
         "singleton:false album::^$$": $$albumartist/$$title/%if{$$track,$$track }$$title   # album-less tracks in an as-is album import
         default: $$albumartist/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
-        "singleton:true album::.": $$artist/$$album/%if{$$track,$$track }$$title
-        singleton: $$artist/Singles/$$title
+        "singleton:true album::.": %if{$$albumartist,$$albumartist,$$artist}/$$album/%if{$$track,$$track }$$title
+        singleton: %if{$$albumartist,$$albumartist,$$artist}/Singles/$$title
         comp: Compilations/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
   beets_normpunct:
     content: |
@@ -455,9 +460,15 @@ configs:
       - an unmatched (as-is) track whose artist only differs in capitalisation from one
         already in the library takes the library's spelling ('orla gartland' -> 'Orla
         Gartland'), preferring the MusicBrainz-matched spelling, then the most common;
+      - `beet tidyartists` (run nightly): a collaboration ("Anne-Marie & Aitch",
+        "X feat. Y") is filed under its main artist, so Navidrome shows it there; all
+        artists stay credited on the track;
       - log every file move to /config/moves.tsv so relink.py can tell music-grabber
         where its downloads went (it rebuilds its playlists from the paths it stored)."""
+      import re
+
       from beets.plugins import BeetsPlugin
+      from beets.ui import Subcommand
       from beets.util import displayable_path
 
       MOVES = "/config/moves.tsv"
@@ -508,13 +519,121 @@ configs:
           return changed
 
 
+      FEAT = re.compile(r"\s+(?:feat\.?|ft\.?|featuring|with)\s+", re.I)
+      JOIN = re.compile(r"\s*(?:[,;/]|&|\s+[x×]\s+|\s+and\s+)\s*", re.I)
+
+
+      def key(name):
+          """Compare names ignoring case, spaces and punctuation: 'Anne - Marie' == 'Anne-Marie'."""
+          return re.sub(r"\W+", "", (name or "").lower())
+
+
+      def spellings(lib, aliases):
+          """key -> the library's preferred spelling (MusicBrainz-matched first, then most used)."""
+          score = {}
+          with lib.transaction() as tx:
+              rows = tx.query(
+                  "SELECT artist, mb_trackid != '' FROM items UNION ALL "
+                  "SELECT albumartist, mb_albumid != '' FROM items UNION ALL "
+                  "SELECT artists, 1 FROM items UNION ALL SELECT albumartists, 1 FROM items")
+          for (names, mb) in rows:
+              for name in (names or "").split("\\\u2400"):   # multi-value fields: 'a\\␀b'
+                  if name:
+                      k = score.setdefault(key(name), {})
+                      m, n = k.get(name, (0, 0))
+                      k[name] = (m + mb, n + 1)
+          spell = {k: max(v, key=v.get) for k, v in score.items()}
+          for alias, name in aliases.items():   # config normpunct.aliases: other names for an artist
+              spell[key(alias)] = name
+          return spell
+
+
+      def main_artist(name, credits, spell):
+          """Main artist of a credit: MusicBrainz's first artist, the part before
+          feat./ft./with, or the first of an '&' / ',' / 'x' / 'and' list if that first
+          name is an artist in its own right (so 'Mumford & Sons' stays whole)."""
+          if credits and len(credits) > 1 and credits[0]:
+              name = credits[0]
+          elif name:
+              name = FEAT.split(name, 1)[0]
+              parts = JOIN.split(name)
+              if len(parts) > 1 and key(parts[0]) in spell:
+                  name = parts[0]
+          return spell.get(key(name), name) if name else name
+
+
+      def tidy_artists(lib, query, aliases, pretend=False, log=print):
+          spell = spellings(lib, aliases)
+          n = 0
+
+          def retarget(obj, new):
+              obj.albumartist = new
+              obj.albumartists = [new]
+              for f in ("albumartist_sort", "albumartist_credit"):
+                  obj[f] = ""
+              for f in ("albumartists_sort", "albumartists_credit"):
+                  obj[f] = []
+
+          for album in lib.albums(query):
+              if album.comp:
+                  continue
+              new = main_artist(album.albumartist, album.albumartists, spell)
+              if new and new != album.albumartist:
+                  n += 1
+                  log(f"album: {album.albumartist} - {album.album}  ->  {new}")
+                  if not pretend:
+                      retarget(album, new)
+                      album.store(inherit=True)
+                      for item in album.items():
+                          item.try_write()
+                      album.move()
+          for item in lib.items(query):
+              if item.album_id is not None:
+                  continue
+              new = main_artist(item.artist, item.artists, spell)
+              if new and new != item.albumartist:
+                  n += 1
+                  log(f"single: {item.artist} - {item.title}  [{item.albumartist}]  ->  {new}")
+                  if not pretend:
+                      retarget(item, new)
+                      item.store()
+                      item.try_write()
+                      item.move()
+                      item.store()
+          amap = {key(a): v for a, v in aliases.items()}
+          for item in lib.items(query):   # track artist: aliases always, library spelling if unmatched
+              if not item.artist:
+                  continue
+              new = amap.get(key(item.artist)) or (
+                  item.artist if item.mb_trackid else spell.get(key(item.artist), item.artist))
+              if new != item.artist:
+                  n += 1
+                  log(f"artist: {item.artist} - {item.title}  ->  {new}")
+                  if not pretend:
+                      item.artist = new
+                      item.store()
+                      item.try_write()
+          log(f"tidyartists: {n} {'would change' if pretend else 'changed'}")
+
+
       class NormPunctPlugin(BeetsPlugin):
           def __init__(self):
               super().__init__()
+              self.config.add({"aliases": {}})
               # Runs after items are added to the library, before files are moved/written,
               # for matched *and* as-is imports.
               self.import_stages = [self.stage]
               self.register_listener("item_moved", self.moved)
+
+          def commands(self):
+              cmd = Subcommand("tidyartists", help="file collaborations under their main artist")
+              cmd.parser.add_option("-p", "--pretend", action="store_true", help="only show changes")
+
+              def run(lib, opts, args):
+                  aliases = {k: str(v) for k, v in self.config["aliases"].get(dict).items()}
+                  tidy_artists(lib, args, aliases, opts.pretend, log=lambda m: print(m))
+              cmd.func = run
+              return [cmd]
 
           def moved(self, item, source, destination):
               with open(MOVES, "a", encoding="utf-8") as f:
@@ -584,9 +703,10 @@ configs:
       if [ "$$(date +%u)" = 7 ]; then   # Sundays: retry MusicBrainz for as-is items, and missing lyrics
         echo "== weekly retry"
         beet import -q -L -s singleton:true 'mb_trackid::^$$'
-        beet import -q -L 'mb_albumid::^$$' singleton:false
+        beet import -q -L 'mb_albumid::^$$'
         beet lyrics 'lyrics::^$$'
       fi
+      beet tidyartists
       python3 /etc/beets/relink.py
       echo "== $$(date) done"
       rm -rf "$$W"
