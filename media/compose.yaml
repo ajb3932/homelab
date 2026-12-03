@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: 5d17cc56adbf
+      homelab.config-hash: f06ad6a7f56e
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -443,12 +443,13 @@ configs:
         aliases:            # other names an artist appears under -> the name to file them as
           Santan Dave: Dave
           MILEY: Miley Cyrus
+          (G)I-DLE: i-dle
 
       paths:
         "singleton:false album::^$$": $$albumartist/$$title/%if{$$track,$$track }$$title   # album-less tracks in an as-is album import
         default: $$albumartist/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
-        "singleton:true album::.": %if{$$albumartist,$$albumartist,$$artist}/$$album/%if{$$track,$$track }$$title
-        singleton: %if{$$albumartist,$$albumartist,$$artist}/Singles/$$title
+        "singleton:true album::.": "%if{$$albumartist,$$albumartist,$$artist}/$$album/%if{$$track,$$track }$$title"
+        singleton: "%if{$$albumartist,$$albumartist,$$artist}/Singles/$$title"
         comp: Compilations/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
   beets_normpunct:
     content: |
@@ -551,13 +552,15 @@ configs:
       def main_artist(name, credits, spell):
           """Main artist of a credit: MusicBrainz's first artist, the part before
           feat./ft./with, or the first of an '&' / ',' / 'x' / 'and' list if that first
-          name is an artist in its own right (so 'Mumford & Sons' stays whole)."""
+          name is an artist in its own right (so 'Mumford & Sons' stays whole) or the
+          credit is a cast list ('A & B & C')."""
           if credits and len(credits) > 1 and credits[0]:
               name = credits[0]
           elif name:
               name = FEAT.split(name, 1)[0]
               parts = JOIN.split(name)
-              if len(parts) > 1 and key(parts[0]) in spell:
+              cast = len(re.findall(r"\s&\s", name)) >= 2   # 'A & B & C': a list of people, not a band
+              if len(parts) > 1 and (cast or key(parts[0]) in spell):
                   name = parts[0]
           return spell.get(key(name), name) if name else name
 
