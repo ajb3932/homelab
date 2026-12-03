@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: f06ad6a7f56e
+      homelab.config-hash: 36462d6091d3
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -359,10 +359,13 @@ services:
         target: /etc/beets/scheduler.sh
       - source: beets_relink
         target: /etc/beets/relink.py
+      - source: beets_ndcarry
+        target: /etc/beets/ndcarry.py
     volumes:
       - /pool/media/music:/music
       - /lab/appdata/media/beets:/config
       - /lab/appdata/media/mgrbr:/mgrbr   # music-grabber DB: relink.py updates paths of files beets moved
+      - /lab/appdata/media/navidrome:/navidrome   # Navidrome DB: ndcarry.py carries plays/stars/playlists over to moved files
   navidrome:
     container_name: navidrome
     image: deluan/navidrome:latest
@@ -372,6 +375,7 @@ services:
     restart: unless-stopped
     environment:
       - ND_PLAYLISTSPATH=playlists
+      - ND_SCANNER_PURGEMISSING=full   # quick scans keep missing entries so beets' ndcarry.py can move their plays first
     volumes:
       - /pool/media/music:/music:ro
       - /lab/appdata/media/navidrome:/data
@@ -451,6 +455,7 @@ configs:
         "singleton:true album::.": "%if{$$albumartist,$$albumartist,$$artist}/$$album/%if{$$track,$$track }$$title"
         singleton: "%if{$$albumartist,$$albumartist,$$artist}/Singles/$$title"
         comp: Compilations/$$album%aunique{} ($$year)/%if{$$multidisc,$$disc-}$$track $$title
+
   beets_normpunct:
     content: |
       """Local tidy-ups for Navidrome:
@@ -711,6 +716,9 @@ configs:
       fi
       beet tidyartists
       python3 /etc/beets/relink.py
+      if [ -f /navidrome/navidrome.db ]; then   # give Navidrome's watcher time to see the moves, then carry plays/stars over
+        sleep 300; python3 /etc/beets/ndcarry.py
+      fi
       echo "== $$(date) done"
       rm -rf "$$W"
   beets_scheduler:
@@ -772,3 +780,65 @@ configs:
           sys.exit(0)
       os.replace(work, f"/config/logs/moves-{time.strftime('%Y%m%d-%H%M%S')}.tsv")
       print(f"relink: {len(moves)} moves, {n} music-grabber entries updated")
+  beets_ndcarry:
+    content: |
+      """Carry Navidrome plays/stars/ratings/playlist entries over from files beets moved.
+      Navidrome can't recognise a file that was both moved and retagged, so it keeps the old
+      entry as "missing" (with its play counts etc.) and adds the new path as a new song.
+      For each missing entry whose old path is in beets' move logs, follow the move chain to
+      the current path and move the user data onto that entry. Safe to re-run; entries whose
+      new path Navidrome hasn't scanned yet are picked up on the next run. Leftover missing
+      entries are purged by Navidrome on a full scan (ND_SCANNER_PURGEMISSING=full)."""
+      import glob, os, sqlite3
+
+      DB = "/navidrome/navidrome.db"
+      mv = {}
+      for f in sorted(glob.glob("/config/logs/moves-*.tsv")):
+          for line in open(f, encoding="utf-8", errors="surrogateescape"):
+              s, _, d = line.rstrip("\n").partition("\t")
+              if d and s != d:
+                  mv[s] = d
+
+      def follow(p):
+          seen = set()
+          while p in mv and p not in seen:
+              seen.add(p)
+              p = mv[p]
+          return p
+
+      db = sqlite3.connect(DB, timeout=120)
+      db.execute("pragma busy_timeout=120000")
+      live = dict(db.execute("select path, id from media_file where missing=0"))
+      todo = db.execute("""select id, path from media_file m where missing=1 and (
+          exists(select 1 from annotation a where a.item_type='media_file' and a.item_id=m.id)
+          or exists(select 1 from playlist_tracks pt where pt.media_file_id=m.id)
+          or exists(select 1 from scrobbles s where s.media_file_id=m.id))""").fetchall()
+      ann = pl = waiting = 0
+      for old, path in todo:
+          src = "/music/" + path
+          if src not in mv:
+              continue
+          new = live.get(follow(src)[len("/music/"):])
+          if not new:
+              waiting += 1
+              continue
+          for (u, pc, pd, r, st, sa, ra) in db.execute(
+                  "select user_id,play_count,play_date,rating,starred,starred_at,rated_at from annotation "
+                  "where item_type='media_file' and item_id=?", (old,)).fetchall():
+              if db.execute("select 1 from annotation where item_type='media_file' and item_id=? and user_id=?",
+                            (new, u)).fetchone():
+                  db.execute("""update annotation set play_count=coalesce(play_count,0)+?,
+                      play_date=case when play_date is null or (? is not null and ?>play_date) then ? else play_date end,
+                      rating=max(rating,?), starred=(starred or ?),
+                      starred_at=coalesce(starred_at,?), rated_at=coalesce(rated_at,?)
+                      where item_type='media_file' and item_id=? and user_id=?""",
+                             (pc or 0, pd, pd, pd, r or 0, st, sa, ra, new, u))
+                  db.execute("delete from annotation where item_type='media_file' and item_id=? and user_id=?", (old, u))
+              else:
+                  db.execute("update annotation set item_id=? where item_type='media_file' and item_id=? and user_id=?",
+                             (new, old, u))
+              ann += 1
+          pl += db.execute("update playlist_tracks set media_file_id=? where media_file_id=?", (new, old)).rowcount
+          db.execute("update scrobbles set media_file_id=? where media_file_id=?", (new, old))
+          db.commit()
+      print(f"ndcarry: {ann} play/star records and {pl} playlist entries carried over, {waiting} waiting for a Navidrome scan")
