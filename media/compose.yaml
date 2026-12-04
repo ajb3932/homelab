@@ -337,7 +337,7 @@ services:
     container_name: beets
     restart: unless-stopped
     labels:
-      homelab.config-hash: 36462d6091d3
+      homelab.config-hash: 2edd28a0c5bf
     user: 1000:1000
     entrypoint: ["sh", "/etc/beets/scheduler.sh"]
     ulimits:
@@ -397,7 +397,7 @@ configs:
       library: /config/library.db
       statefile: /config/state.pickle
       pluginpath: [/etc/beets/plugins]
-      plugins: musicbrainz chroma ftintitle lyrics normpunct filetote playlist duplicates info
+      plugins: musicbrainz chroma ftintitle lyrics normpunct filetote playlist duplicates info fetchart
       original_date: yes            # use first-release year (e.g. 52nd Street = 1978)
 
       import:
@@ -438,6 +438,9 @@ configs:
           enabled: yes
           extensions: .lrc
         filenames: folder.jpg cover.jpg
+      fetchart:                      # cover.jpg per album folder (Navidrome shows it as album art)
+        auto: yes
+        sources: [filesystem, coverart]   # MusicBrainz only: iTunes guesses wrong for bucket albums (Singles, Live Sessions)
       playlist:                      # rewrite .m3u entries when files move, so playlists never break
         auto: yes
         playlist_dir: /music/playlists
@@ -713,6 +716,7 @@ configs:
         beet import -q -L -s singleton:true 'mb_trackid::^$$'
         beet import -q -L 'mb_albumid::^$$'
         beet lyrics 'lyrics::^$$'
+        beet fetchart -q
       fi
       beet tidyartists
       python3 /etc/beets/relink.py
