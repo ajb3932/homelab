@@ -382,28 +382,6 @@ services:
     networks:
       - proxy-net
       - default
-  # Ambient light for the LG TV: the TV's Hyperion.NG (webOS loader) grabs the screen and forwards
-  # it here over flatbuffers (19400); this instance drives the Innr strip (light.innr_fl_230_c)
-  # via the Home Assistant LED device, which the TV's older build lacks. No official image exists,
-  # so build one from the upstream release .deb.
-  hyperion:
-    container_name: hyperion
-    image: local/hyperion-ng:2.2.1
-    build:
-      dockerfile_inline: |
-        FROM debian:bookworm-slim
-        ARG HYPERION_VERSION=2.2.1
-        RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
-         && curl -fsSL -o /tmp/h.deb https://github.com/hyperion-project/hyperion.ng/releases/download/$${HYPERION_VERSION}/Hyperion-$${HYPERION_VERSION}-Linux-amd64.deb \
-         && apt-get install -y --no-install-recommends /tmp/h.deb libexpat1 libfontconfig1 libglib2.0-0 \
-         && rm -rf /tmp/h.deb /var/lib/apt/lists/*
-        ENTRYPOINT ["hyperiond", "--userdata", "/config"]
-    ports:
-      - "8090:8090"     # web UI / JSON-RPC
-      - "19400:19400"   # flatbuffer input from the TV
-    volumes:
-      - /lab/appdata/media/hyperion:/config
-    restart: unless-stopped
 networks:
   default:
     driver: bridge
