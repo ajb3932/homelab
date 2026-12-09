@@ -95,19 +95,6 @@ services:
     ports:
       - 8989:8989
     restart: unless-stopped
-  sonarr-kids:
-    image: lscr.io/linuxserver/sonarr:latest
-    container_name: sonarr-kids
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=${TZ}
-    volumes:
-      - /lab/appdata/media/sonarr-kids:/config
-      - /pool/media:/media
-    ports:
-      - 8787:8787
-    restart: unless-stopped
   radarr:
     image: lscr.io/linuxserver/radarr:latest
     container_name: radarr
@@ -133,19 +120,6 @@ services:
       - /pool/media:/media
     ports:
       - 7676:7676
-    restart: unless-stopped
-  radarr-kids:
-    image: lscr.io/linuxserver/radarr:latest
-    container_name: radarr-kids
-    environment:
-      - PUID=1000
-      - PGID=1000
-      - TZ=${TZ}
-    volumes:
-      - /lab/appdata/media/radarr-kids:/config
-      - /pool/media:/media
-    ports:
-      - 7575:7575
     restart: unless-stopped
   sportarr:
     image: sportarr/sportarr:latest
