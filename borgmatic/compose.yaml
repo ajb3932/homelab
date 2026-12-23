@@ -38,6 +38,32 @@ services:
       - BACKUP_CRON=* * 31 2 *   # Impossible date — effectively disables it
     networks:
       - db_network
+  # Web GUI for browsing, searching, restoring and checking the same two borg repos.
+  # borgmatic still runs the nightly backup (it also dumps the databases).
+  borg-ui:
+    image: ainullcode/borg-ui:2.4.14
+    container_name: borg-ui
+    ports:
+      - 8083:8081
+    volumes:
+      - /lab/appdata/borg-ui/data:/data           # settings, stored passphrases, logs
+      - borg_ui_cache:/home/borg/.cache/borg      # rebuildable, so kept out of the backed-up appdata
+      - /lab/archive:/archive:rslave              # local repo is /archive/borg/data; empty unless the disk is mounted
+      - /lab/restores:/restores                   # restore here, then copy into place; live data is not mounted
+      - /lab/appdata/borgmatic/.ssh:/import-ssh:ro  # id_borg, the Pi's append-only key, for importing in the UI
+    restart: unless-stopped
+    environment:
+      - TZ=Europe/London
+      - PUID=0                      # borgmatic writes the local repo as root
+      - PGID=0
+      - LOCAL_MOUNT_POINTS=/archive,/restores
+      - REDIS_HOST=disabled
+      - ENABLE_STARTUP_LICENSE_SYNC=false
+      - BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
+
+volumes:
+  borg_ui_cache:
+
 networks:
   db_network:
     external: true
