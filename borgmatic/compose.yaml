@@ -49,17 +49,26 @@ services:
       - /lab/appdata/borg-ui/data:/data           # settings, stored passphrases, logs
       - borg_ui_cache:/home/borg/.cache/borg      # rebuildable, so kept out of the backed-up appdata
       - /lab/archive:/archive:rslave              # local repo is /archive/borg/data; empty unless the disk is mounted
-      - /lab/restores:/restores                   # restore here, then copy into place; live data is not mounted
+      - /lab/restores:/restores                   # restore here, then copy into place; live data is read-only below
+      - /lab/db-dumps:/dumps                      # database dumps, written just before each backup
+      # Live data to back up: read-only, at the same paths borgmatic uses
+      - /lab/appdata:/src/appdata:ro
+      - /lab/immich:/src/photos:ro
+      - /lab/data:/src/data:ro
+      - /lab/scripts:/src/lab-extra/scripts:ro
       - /lab/appdata/borgmatic/.ssh:/import-ssh:ro  # id_borg, the Pi's append-only key, for importing in the UI
     restart: unless-stopped
     environment:
       - TZ=Europe/London
       - PUID=0                      # borgmatic writes the local repo as root
       - PGID=0
-      - LOCAL_MOUNT_POINTS=/archive,/restores
+      - LOCAL_MOUNT_POINTS=/archive,/restores,/src,/dumps
       - REDIS_HOST=disabled
       - ENABLE_STARTUP_LICENSE_SYNC=false
       - BORG_RELOCATED_REPO_ACCESS_IS_OK=yes
+    networks:
+      - default
+      - db_network                  # to dump the databases over the network
 
 volumes:
   borg_ui_cache:

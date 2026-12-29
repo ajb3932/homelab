@@ -2,6 +2,7 @@ services:
   reitti:
     image: dedicatedcode/reitti:latest
     container_name: reitti
+    restart: unless-stopped
     ports:
       - 8088:8080
     depends_on:
@@ -24,6 +25,7 @@ services:
   postgis:
     image: postgis/postgis:17-3.5-alpine
     container_name: reitti-db
+    restart: unless-stopped
     environment:
       POSTGRES_USER: reitti
       POSTGRES_PASSWORD: reitti
@@ -41,6 +43,7 @@ services:
   redis:
     image: redis:7-alpine
     container_name: reitti-redis
+    restart: unless-stopped
     volumes:
       - /lab/appdata/reitti/redis:/data
     healthcheck:
