@@ -13,7 +13,7 @@ services:
       MEMOS_GID: 1000
       MEMOS_PORT: 5230
       MEMOS_DRIVER: sqlite
-      MEMOS_INSTANCE_URL: https://memos.piandchips.uk
+      MEMOS_INSTANCE_URL: https://note.piandchips.uk
 networks:
   default:
     name: proxy-net
