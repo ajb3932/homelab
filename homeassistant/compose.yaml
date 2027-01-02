@@ -21,3 +21,22 @@ services:
       - /lab/appdata/mosquitto/config:/mosquitto/config
       - /lab/appdata/mosquitto/data:/mosquitto/data
       - /lab/appdata/mosquitto/log:/mosquitto/log
+  gunkly:
+    image: gunkly/gunkly:0.18
+    container_name: gunkly
+    user: "1000:1000"
+    restart: unless-stopped
+    ports:
+      - "4865:4865"
+    volumes:
+      - /lab/appdata/gunkly:/data
+    environment:
+      TZ: Europe/London
+      GUNKLY_BASE_URL: http://10.0.0.10:4865
+      GUNKLY_SECRET_KEYS: ${GUNKLY_SECRET_KEYS}
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 40s
